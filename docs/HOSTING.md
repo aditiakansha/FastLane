@@ -18,6 +18,7 @@ Everything below is **planned**. The scripts it mentions will be written in Phas
 4. **Raise the open-file limit** on the host. Each connected student is a socket, so 5,000 players need comfortably more than the usual default (the install notes will say what to set).
 5. **Keep the server and Neon in nearby regions.** The hot path doesn't touch the database, but batch writes and crash recovery do.
 6. **Before an event**, run the pre-flight check: it wakes Neon, checks the database connection and confirms the open-file limit.
+7. **Google sign-in needs a stable HTTPS address.** The callback (`https://play-api.yourdomain.com/auth/google/callback`) is registered once in Google Cloud Console. When you launch a fresh EC2 instance for an event, you just point the same DNS name at it, so nothing in Google's console changes. Admin login sessions live in Neon, so replacing the server doesn't invalidate them. With a laptop and tunnel, register the tunnel's hostname instead.
 
 ---
 
@@ -85,4 +86,5 @@ AWS Lambda and Google Cloud Run are designed for short, stateless requests that 
 
 - The frontend loads from `https://quiz.yourdomain.com` and opens its WebSocket to `wss://play-api.yourdomain.com`.
 - The server's `ALLOWED_ORIGINS` setting must list the frontend's origin.
+- The admin login cookie is set for the shared parent domain (`COOKIE_DOMAIN=.yourdomain.com`), so the frontend and the API see the same login. This works because both are subdomains of your domain.
 - Images are served from static hosting (your domain or a CDN), never through the game server.

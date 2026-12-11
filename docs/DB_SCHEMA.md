@@ -8,12 +8,13 @@ Target: **PostgreSQL on Neon.** This is a design document. The SQL below is a dr
 2. **Every answer is stored**, with enough detail to rebuild any score and to audit disputes: what was chosen, the client-reported time, the server-measured time, the time used for scoring, and the points awarded.
 3. **A session freezes its own copy of the quiz.** Editing a quiz later never changes an old report.
 4. **First answer wins, enforced by the database.** A unique key on (question, player) makes retries and duplicate sends harmless.
-5. **Keep personal data minimal.** Display name, an optional identifier you choose to collect, and a hashed session token. We do not store IP addresses.
+5. **Keep personal data minimal.** For students: a display name, an optional identifier you choose to collect, and a hashed session token. For admins: their Google email and Google's stable user id. We do not store IP addresses, and we never store a password (admins sign in with Google).
 
 ## 2. Entity overview
 
 ```mermaid
 erDiagram
+    ADMINS ||--o{ ADMIN_SESSIONS : "signs in with"
     ADMINS ||--o{ QUIZZES : owns
     ADMINS ||--o{ SESSIONS : hosts
     QUIZZES ||--o{ QUESTIONS : contains
@@ -30,7 +31,7 @@ erDiagram
 
 Two groups of tables:
 
-- **Authoring** (what the organizer builds and reuses): `admins`, `quizzes`, `questions`, `options`.
+- **Authoring and access** (who may organize, and what they build and reuse): `admins` (the allowlist), `admin_sessions`, `quizzes`, `questions`, `options`.
 - **Live and results** (what one run produces): `sessions`, `session_questions`, `players`, `answers`, `standings`, `session_events`.
 
 ## 3. Draft SQL
@@ -45,13 +46,29 @@ create type session_status as enum ('lobby', 'running', 'paused', 'finished', 'a
 create type answer_status  as enum ('accepted', 'late');
 
 -- ---------- authoring ----------
-create table admins (
-  id            uuid primary key default gen_random_uuid(),
-  email         text not null unique,
-  display_name  text not null,
-  password_hash text not null,                 -- argon2id or bcrypt, never plain text
-  created_at    timestamptz not null default now()
+create type admin_role as enum ('owner', 'admin');
+
+create table admins (                      -- this table IS the allowlist of who may sign in
+  id             uuid primary key default gen_random_uuid(),
+  email          text not null,              -- the Google account email
+  display_name   text,
+  role           admin_role not null default 'admin',  -- 'owner' can add and remove admins
+  google_sub     text unique,                -- Google's stable user id, filled in on first sign-in
+  is_active      boolean not null default true,
+  added_by       uuid references admins(id),
+  created_at     timestamptz not null default now(),
+  last_login_at  timestamptz
 );
+create unique index admins_email_key on admins (lower(email));
+
+create table admin_sessions (              -- server-side login sessions (survive a server restart)
+  id_hash     bytea primary key,           -- sha-256 of the random value held in the browser cookie
+  admin_id    uuid not null references admins(id) on delete cascade,
+  created_at  timestamptz not null default now(),
+  expires_at  timestamptz not null,
+  user_agent  text
+);
+create index admin_sessions_by_admin on admin_sessions (admin_id);
 
 create table quizzes (
   id              uuid primary key default gen_random_uuid(),
@@ -113,6 +130,8 @@ create table sessions (
   status            session_status not null default 'lobby',
   scoring           jsonb not null,                  -- frozen quiz-level scoring and streak rules
   collect_identity  boolean not null default false,  -- ask students for roll number or email?
+  prepare_lead_ms   integer not null default 3000 check (prepare_lead_ms between 1000 and 15000),
+                                                     -- how far ahead each question is sent for preloading
   current_idx       integer not null default -1,     -- -1 = lobby, otherwise index of the open question
   created_at        timestamptz not null default now(),
   started_at        timestamptz,
@@ -141,7 +160,8 @@ create table session_questions (          -- frozen copy of each question for th
   numeric_tol        numeric       not null default 0,
   tolerance_kind     tolerance_kind not null default 'abs',
   options            jsonb,         -- [{"i":0,"label":"...","image_url":null,"is_correct":true}, ...]
-  opened_at          timestamptz,   -- server clock: when the question was opened to players
+  prepared_at        timestamptz,   -- server clock: when the content was sent to phones to preload
+  opened_at          timestamptz,   -- server clock: the scheduled start instant, t = 0 for every player
   closed_at          timestamptz,
   unique (session_id, idx)
 );
@@ -149,12 +169,15 @@ create table session_questions (          -- frozen copy of each question for th
 create table players (
   id                    uuid primary key default gen_random_uuid(),
   session_id            uuid not null references sessions(id) on delete cascade,
-  display_name          text not null,
+  display_name          text not null,              -- exactly as the student typed it, shown on screen
+  name_key              text not null,              -- normalised form used for uniqueness (see section 8)
+  name_released_at      timestamptz,                -- set if the host frees this name for someone else
   token_hash            bytea not null unique,       -- sha-256 of the browser-stored session token
   external_ref          text,                         -- roll number or email, only if collect_identity
   joined_at             timestamptz not null default now(),
   joined_before_idx     integer not null default 0,  -- first question this player could answer (mid-joins)
   last_seen_at          timestamptz,
+  last_rtt_ms           integer,                     -- latest measured round trip, used for the time credit
   left_at               timestamptz,                 -- informational; their score stays on the board
   -- running totals, written at checkpoints and when the session finishes
   total_points          integer not null default 0,
@@ -168,7 +191,8 @@ create table players (
   total_correct_time_ms bigint  not null default 0,  -- tie-break: sum of response times on correct answers
   final_rank            integer
 );
-create unique index players_unique_name on players (session_id, lower(display_name));
+-- the database arbiter for nicknames: one live holder of each normalised name per session
+create unique index players_unique_name on players (session_id, name_key) where name_released_at is null;
 create index players_board on players (session_id, total_points desc, longest_streak desc);
 
 create table answers (
@@ -179,9 +203,11 @@ create table answers (
   status              answer_status not null default 'accepted',
   selected            smallint[],                    -- chosen option indexes (single / multi)
   numeric_value       numeric,                       -- numeric answer
-  client_elapsed_ms   integer not null,              -- what the phone reported
-  server_elapsed_ms   integer not null,              -- receive time minus the question's opened_at
-  used_elapsed_ms     integer not null,              -- the value scoring actually used (validated)
+  client_elapsed_ms   integer not null,              -- what the phone reported, from the scheduled start instant
+  server_elapsed_ms   integer not null,              -- server receive time minus the question's opened_at
+  delay_credit_ms     integer not null default 0,    -- network-delay credit allowed for this player (SCORING.md section 1)
+  used_elapsed_ms     integer not null,              -- the value scoring used: the phone's claim clamped into
+                                                     -- [server_elapsed - delay_credit, server_elapsed]
   received_at         timestamptz not null,
   is_correct          boolean not null,
   correct_fraction    numeric(5,4) not null default 0,  -- the "c" in SCORING.md
@@ -220,9 +246,11 @@ create index session_events_by_session on session_events (session_id, at);
 
 | Flow | Reads | Writes |
 |------|-------|--------|
+| Admin signs in with Google | `admins` (is the email on the list?) | `admins.google_sub`, `admins.last_login_at`, `admin_sessions` |
+| Owner adds or removes an admin | `admins` | `admins` |
 | Admin builds or imports a quiz | `admins` | `quizzes`, `questions`, `options` |
 | Admin launches a session | `quizzes`, `questions`, `options` | `sessions`, `session_questions` (frozen copy) |
-| Student joins | `sessions` | `players` (name, token hash) |
+| Student joins | `sessions`, in-memory name check | `players` (name, `name_key`, token hash) |
 | Student reconnects | `players` (by `token_hash`) | `players.last_seen_at` |
 | Student answers | in memory only | `answers`, batched, after the ack |
 | Question ends | in memory | `session_questions.closed_at`, `standings`, `players` totals |
@@ -266,11 +294,24 @@ order by total_points desc, longest_streak desc,
          total_correct_time_ms asc, joined_at asc;
 ```
 
-## 7. Open questions for you (schema)
+## 7. Decisions and proposed defaults (schema)
 
-- **S1.** Keep `external_ref` (roll number or email), optional per session? (See flow question F1.)
-- **S2.** Keep the **`standings`** snapshot table? It lets reports show how each student's rank moved question by question and makes leaderboard history cheap to read back. It costs about 5,000 rows per question. I recommend keeping it.
-- **S3.** Late answers: I store them with `status = 'late'` and 0 points, for dispute handling. Do you want that, or should late answers be dropped?
-- **S4.** One admin or several? The schema supports several. A single seeded admin is enough to start.
-- **S5.** Do you want to keep answers forever, or purge sessions after some period? It affects only Neon storage, and the default here is "keep".
-- **S6.** `quizzes.streak_rules` and `sessions.scoring` are JSON, so the streak-bonus design (SCORING.md §6) can change without a migration. OK, or would you rather have strict columns?
+| ID | Question | Status |
+|----|----------|--------|
+| S1 | Keep `external_ref` (roll number or email), optional per session? | **Default: keep it.** `sessions.collect_identity` is off unless the host turns it on. |
+| S2 | Keep the `standings` snapshot table? | **Default: keep it.** About 5,000 rows per question, and it makes rank history cheap to report. |
+| S3 | Late answers: store with `status = 'late'` and 0 points, or drop? | **Default: store them**, for dispute handling. |
+| S4 | One admin or several? | **Resolved: several.** The owner adds and removes admin emails (see `admins`). |
+| S5 | Keep answers forever or purge after a period? | **Default: keep.** Only Neon storage is affected. |
+| S6 | JSON columns (`streak_rules`, `sessions.scoring`) or strict columns? | **Default: JSON**, so the streak design can change without a migration. |
+
+Change any default here and I'll update the schema before it becomes `db/migrations/0001_init.sql`.
+
+## 8. How nicknames are enforced
+
+1. The browser sends the name the student typed.
+2. The server **normalises** it to `name_key`: trim, collapse repeated spaces, Unicode-normalise (NFKC), lowercase, and reject invisible or control characters. Length is 2 to 20 characters. So `Aditya`, `aditya` and `Aditya ` are all the same name.
+3. The room's single goroutine handles join requests **one at a time**. If two students pick the same name in the same instant, whichever request the room processes first gets it. The other is told the name is taken, immediately.
+4. The `players_unique_name` index is the **safety net**: even after a crash and recovery, two live players can never share a `name_key` in one session.
+5. A student who left keeps their name reserved, because their score stays on the board. A different person can't take it. If a phone dies and the student needs to rejoin under the same name on another device, the host can **release** the old name (`name_released_at`), which frees the index entry.
+6. Identity is the **token**, not the name. The browser keeps a random token, and the server stores only its hash (`token_hash`). A reload or reconnect with the token restores the same player.

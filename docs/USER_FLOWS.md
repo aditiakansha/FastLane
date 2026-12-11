@@ -4,11 +4,13 @@ Three kinds of people use FastLane. The diagrams render on GitHub. If a diagram 
 
 | Role | Needs an account? | What they do |
 |------|-------------------|--------------|
-| **Admin (organizer)** | Yes (login) | Builds quizzes, imports CSV, manages the library, launches sessions, reads reports |
+| **Admin (organizer)** | Yes: Google sign-in, only for emails on the admin list | Builds quizzes, imports CSV, manages the library, launches sessions, reads reports |
 | **Host** | Same person as the admin, for now | Runs a live session: starts questions, moves the quiz along, shows the big screen |
 | **Student (participant)** | **No** | Joins with a code or QR, enters a display name, answers questions |
 
-**Do we need an admin user?** Yes. Someone must own quizzes and be allowed to launch sessions and see reports. For v1, a single admin is enough. The database supports several (see `admins` in [DB_SCHEMA.md](DB_SCHEMA.md)). In a session the admin acts as the host. Co-hosts are out of scope for now.
+**Admin sign-in:** admins sign in with **Google**, implemented in the Go server itself (no separate auth service). Signing in with Google proves who someone is, but it doesn't decide who may organize quizzes. For that, the `admins` table is an **allowlist**: only emails on it get in. The first admin (the **owner**) is set through the `OWNER_EMAIL` setting. The owner can add or remove other admins later from the admin site, so more people can be given access as you go. In a session, the admin who launched it acts as the host. Co-hosting at the same time is out of scope for now.
+
+Students need no login at all. They type the code and a display name.
 
 ---
 
@@ -17,9 +19,12 @@ Three kinds of people use FastLane. The diagrams render on GitHub. If a diagram 
 ```mermaid
 flowchart TD
     A[Open admin site] --> B{Logged in?}
-    B -- No --> C[Log in with email and password]
-    C --> D
+    B -- No --> C[Sign in with Google]
+    C --> C2{Email on the admin list?}
+    C2 -- No --> C3[Access denied]
+    C2 -- Yes --> D
     B -- Yes --> D[Dashboard: quiz library and past sessions]
+    D --> V[Owner only: add or remove admin emails]
 
     D --> E[Create new quiz]
     D --> F[Open existing quiz]
@@ -67,9 +72,11 @@ flowchart TD
     B --> C[Lobby screen: code, QR, live player count]
     C --> D{Host presses Start?}
     D -- Not yet --> C
-    D -- Yes --> E[Open question N]
+    D -- Yes --> E0[Prepare question N: send content early, phones preload text and images hidden]
+    E0 --> E1[Short lead time, host sees how many phones are ready]
+    E1 --> E[Scheduled start instant: question appears on every phone at once]
 
-    E --> F[Timer starts, all players see the same synced countdown]
+    E --> F[Timer runs, all players see the same synced countdown]
     F --> G{Timer ended or all answered?}
     G -- No --> F
     G -- Yes --> H[Lock answers]
@@ -77,7 +84,7 @@ flowchart TD
     I --> J[Show leaderboard: top players]
     J --> K{More questions?}
     K -- Yes --> L{Host presses Next or Pause?}
-    L -- Next --> E
+    L -- Next --> E0
     L -- Pause --> M[Paused, players see waiting screen] --> L
     K -- No --> N[Final podium and full standings]
     N --> O[Session closed, results saved]
@@ -103,8 +110,9 @@ flowchart TD
     H -- No --> I[Lobby: wait for host to start]
     H -- Yes --> J[Mid-quiz join: score starts at 0, wait for the next question]
 
-    I --> K
-    J --> K[Question screen: synced timer and decaying points bar]
+    I --> K0
+    J --> K0[Phone receives the next question early and preloads text and images, hidden]
+    K0 --> K[At the scheduled start instant the question appears: synced timer and decaying points bar]
     K --> L[Pick option, several options, or type a number]
     L --> M[Submit]
     M --> N{Server acknowledged?}
@@ -116,7 +124,7 @@ flowchart TD
     Q --> R
     R --> S[Leaderboard: top 10 and my rank]
     S --> T{More questions?}
-    T -- Yes --> K
+    T -- Yes --> K0
     T -- No --> U[Final screen: my score and rank]
 ```
 
@@ -136,6 +144,10 @@ flowchart TD
 
 A student who closes the tab and rejoins on the same device gets their score back via the stored token. A student who leaves for good keeps their score on the leaderboard, ranked among everyone else.
 
+### Name rules
+
+Names are trimmed, compared case-insensitively and checked for look-alike or invisible characters, so `Aditya` and `aditya ` count as the same name. If two students choose the same name at the same instant, the first request the server handles gets it and the other is told immediately. Names are 2 to 20 characters. A student who left keeps their name reserved. If someone's phone dies and they need to rejoin on another device with the same name, the host can release the old name from the host console. Full mechanics: [DB_SCHEMA.md §8](DB_SCHEMA.md).
+
 ---
 
 ## 4. What happens when a student submits an answer
@@ -148,22 +160,26 @@ sequenceDiagram
     participant N as Neon Postgres
 
     S->>G: answer {question, choice, elapsed_ms}
-    G->>G: validate time and first-answer-wins
+    G->>G: clamp the claimed time, first answer wins
     G->>G: grade and compute points
-    G-->>S: ack {correct hidden until reveal, accepted}
+    G-->>S: ack received, correctness hidden until the reveal
     G->>W: queue answer record
     Note over G,S: The student is answered here, before any DB write
     W->>N: batched INSERT every few hundred ms
     N-->>W: ok
 ```
 
-The scoring path never waits on the database. If Neon is slow or briefly unreachable, the writer buffers and retries. The game keeps running. This is why 5,000 students can answer in the same few seconds.
+The correct answer never leaves the server before the reveal, and the phone only measures time. The scoring path never waits on the database. If Neon is slow or briefly unreachable, the writer buffers and retries, and the game keeps running. Before each question's results are revealed, the server waits for the writer to finish flushing that question's answers, so a crash can't lose an answer that students have already seen results for. This is why 5,000 students can answer in the same few seconds.
 
 ---
 
-## 5. Open questions for you (flows)
+## 5. Decisions (flows)
 
-- **F1.** Do students enter only a display name, or should the quiz also ask for a roll number or email? A real identifier (the schema has an optional `external_ref` field) makes the final report far easier to match to your records, and it prevents two people claiming the same name. Since you said trust is enough, I'd make it **optional per session**. Your call.
-- **F2.** After each question, should *every* student see the leaderboard, or only the host's big screen plus each student's own rank? The first costs more bandwidth. The plan is top 10 plus own rank on phones, with the full list on request.
-- **F3.** Should the host be able to *re-open* a question after it locks (for example after a mistake in the question)? It affects the schema for corrections. I'd leave it out of v1.
-- **F4.** Do you want an admin "forgot password" flow, or is a single seeded admin account fine for now?
+| ID | Question | Status |
+|----|----------|--------|
+| | Should questions show on the students' own screens? | **Resolved: yes.** Phones show the full question, options and timer. The host screen shows the big-screen version too. |
+| | Image fairness | **Resolved:** content is sent early and preloaded, and everyone's timer starts at the same scheduled instant (see SCORING.md §1.1). |
+| F1 | Display name only, or also roll number or email? | **Default: name only**, with an optional per-session switch to also ask for a roll number or email. |
+| F2 | Leaderboard on phones, or host screen only? | **Default:** top 10 plus the student's own rank on phones, the full top 1000 on the host screen and on request. |
+| F3 | Allow re-opening a locked question? | **Default: no** for v1. |
+| F4 | Admin password reset flow? | **Resolved: not needed.** Admins use Google sign-in. |
