@@ -8,11 +8,26 @@ This is the full definition of how points, partial marks and rankings work. The 
 |--------|---------|
 | `P` | Starting points for the question (organizer-set, default 1000) |
 | `T` | Time allowed, in milliseconds |
-| `t` | Response time in milliseconds, measured by the client from the moment the question was shown, and validated by the server |
+| `t` | Response time in milliseconds, measured by the phone from the question's **scheduled start instant**, then clamped by the server (see §1.1) |
 | `u` | `t / T`, clamped to `[0, 1]` |
 | `c` | Correctness fraction in `[0, 1]` (see §3) |
 | `f` | Optional floor fraction `min_fraction`, default 0 |
 | `W` | Optional full-points window `full_points_ms`, default 0 |
+
+### 1.1 How `t` is measured and validated
+
+1. The server sends each question to every phone **a few seconds early** (`prepare_lead_ms`, default 3 s) so text and images preload while hidden. It also announces a **scheduled start instant** in server time.
+2. Each phone has estimated its offset from the server clock (a few ping/pong rounds at join, refreshed during the quiz). At the start instant the question appears on every phone at once, and `t = 0` for everyone. Because the start was announced in advance, network delay and slow image loading do not cost anyone time.
+3. When a student answers, the phone reports its elapsed time. The server also knows its own elapsed time (`server_elapsed` = when the answer arrived minus the start instant). The answer necessarily spent some time travelling to the server, so the server **clamps the phone's claim**:
+
+```
+credit  = that player's measured one-way delay + a small margin, capped (default cap 1000 ms)
+t_used  = clamp( t_claimed,  server_elapsed − credit,  server_elapsed )
+```
+
+   The phone can never claim more than the real elapsed time, and can never claim to have been faster than the real elapsed time minus its own network delay. A cheater could shave off at most a fraction of a second, and an honest student on a slow connection is not penalized for the delay.
+4. The answer is **accepted if `t_used ≤ T`**, otherwise it is stored as `late` with 0 points.
+5. The server does all the grading. **The correct answer is never sent to a phone before the reveal**, so nothing in the browser can be read to find it.
 
 ## 2. Time-decay curves
 
@@ -74,7 +89,7 @@ Players are ordered by, in priority:
 4. **Lower total response time** across correct answers.
 5. **Earlier join time.**
 
-A streak counts consecutive questions the player *answered correctly*. A wrong answer, a skipped question or an unanswered question resets it to 0. Partial credit on a multi-select question does **not** extend a streak, since a streak needs a fully correct answer.
+A streak counts consecutive questions the player *answered correctly*. A wrong answer, a skipped question or an unanswered question resets it to 0. Partial credit on a multi-select question scores points but does **not** extend a streak, and it **resets** the streak to 0, since a streak needs consecutive fully correct answers. Late answers also reset it. Total response time (tie-break 4) sums only fully correct answers.
 
 ## 6. Streak bonus points [Open]
 
@@ -103,8 +118,10 @@ Both bonuses are stored separately from time-decay points in the database, so re
 - AhaSlides quiz scoring: https://docs2.ahaslides.com/slides/quiz.md
 - FlexiQuiz live scoring: https://flexiquiz.com/help/create/scoring-your-live-quiz
 
-## 8. Open questions for you
+## 8. Decisions pending (proposed defaults)
 
-- **Q1.** Streak bonus (§6): do you want it at all? If yes, use the proposal as is, or give me the numbers you prefer.
-- **Q2.** Should a correct-but-slow answer ever score 0? With the defaults it does, at the very end of the timer. Setting `min_fraction` to, say, 0.1 means any correct answer is worth at least 10% of `P`.
-- **Q3.** Is the default timer per question fixed per quiz, or do you usually vary it question by question? (The schema supports both, so this affects only the editor's design.)
+| ID | Question | Default until you say otherwise |
+|----|----------|--------------------------------|
+| Q1 | Streak bonus (§6): want it, and with what numbers? | **Off.** Only the tie-break (§5.3) applies. |
+| Q2 | Should a correct answer be worth a minimum share of `P`? | **No floor** (`min_fraction = 0`). A correct answer at the very last moment is worth about 0. |
+| Q3 | Fixed timer per quiz, or varied per question? | The schema supports both. The editor will default to one quiz-wide timer, with a per-question override. |

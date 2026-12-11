@@ -33,3 +33,4 @@ pnpm-debug.log*
 /loadtest/results/
 *.log
 tmp/
+.neon

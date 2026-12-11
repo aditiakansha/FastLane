@@ -2,7 +2,7 @@
 
 > FastLane is a lightweight real-time quiz engine where points decay by the millisecond (linear or quadratic, set by the organizer), built to run 1,000–5,000 simultaneous students with a synced clock and a live leaderboard.
 
-**Status:** Phase 1 (repo setup) done. Phase 2 (user-flow and DB-schema review) is next. There is no application code yet.
+**Status:** Phase 1 (repo setup) done. Phase 2 (user-flow and DB-schema review) is in progress. Phase 3 (the scoring engine, in `server/internal/scoring`) is built and tested. Nothing else is implemented yet.
 
 ---
 
@@ -13,7 +13,9 @@
 - **Question types:** single choice, multi-select (all-or-nothing or partial marks), and numeric answers (exact or with a tolerance). Any question can carry an image.
 - **Everything is configurable by the organizer:** starting points, time per question, decay curve, partial-marks mode and numeric tolerance.
 - **Live leaderboard** ranked by points, then longest correct streak.
+- **Questions appear on every student's own phone or laptop** (and on the host's big screen), with images preloaded so nobody is disadvantaged by slow loading.
 - **Join by QR code or live code.** There are no student accounts, and students can join mid-quiz or reconnect without losing their score.
+- **Admins sign in with Google**, limited to an allowlist of emails. The owner can add more admins later.
 - **Reports:** per-student and per-question stats, exportable as CSV/Excel.
 - **Reusable quizzes:** import from CSV, keep them in a library, run them again.
 
@@ -34,7 +36,7 @@ For a **correct** answer, the points are:
 | **Quadratic** (default) | `points = floor( P × (1 − u²) )` | Small penalty for answering early, steep penalty for answering late |
 | **Linear** | `points = floor( P × (1 − u) )` | Same penalty per second throughout |
 
-Wrong or missing answers score **0**. Answers that arrive after the timer ends are rejected.
+Wrong or missing answers score **0**. An answer whose validated time is past the timer is stored as late and scores 0.
 
 ![Scoring curves](docs/assets/scoring-curves.png)
 
@@ -87,7 +89,9 @@ What we took from this, and what we didn't, is in [docs/SCORING.md](docs/SCORING
 - **Transport:** WebSockets, with a small versioned JSON protocol.
 - **Database:** **Postgres on [Neon](https://neon.tech)** is the durable store: quizzes, sessions, players and every answer. Answers are written in batches, off the hot path.
 - **Frontend:** static files hosted on your own domain. Images are served from static hosting, never through the game server.
-- **Timing:** each client measures its own elapsed time from when the question was rendered, so slow connections aren't punished. The server validates the value and rejects impossible ones.
+- **Timing:** each question is sent to phones early and starts at one scheduled, synced instant. Each phone measures its own elapsed time from that instant, so slow connections aren't punished. The server clamps the claim to what's physically possible (SCORING.md §1.1).
+- **Grading:** always on the server. Phones never receive the correct answer before the reveal.
+- **Admin sign-in:** Google sign-in implemented in Go, with an email allowlist in the database. Students need no login.
 - **Rate limits:** per player token, never per IP, because a campus Wi-Fi puts thousands of students behind a few addresses.
 
 Design decisions and open questions: [docs/DECISIONS.md](docs/DECISIONS.md).
@@ -109,7 +113,7 @@ Serverless platforms (Lambda, Cloud Run) are a poor fit, since the design needs 
 
 Step-by-step notes for each option, including the EC2 spin-up/tear-down routine and the Cloudflare Tunnel setup, are in [docs/HOSTING.md](docs/HOSTING.md). The frontend goes on your domain, with the game server on a subdomain such as `play-api.yourdomain.com`.
 
-You'll need a Neon connection string. Copy `.env.example` to `.env` and fill it in. **`.env` is git-ignored, so never commit it.**
+You'll need a Neon connection string and a Google OAuth client (ID and secret). Copy `.env.example` to `.env` and fill it in. **`.env` is git-ignored, so never commit it.**
 
 ---
 
@@ -128,8 +132,10 @@ FastLane/
 │   ├── DB_SCHEMA.md             # Neon/Postgres schema (draft for review)
 │   ├── HOSTING.md               # laptop, EC2, VPS, containers
 │   └── assets/                  # images used by the docs
-├── server/                  # Go backend (empty for now)
-│   ├── cmd/fastlane/            # main entry point
+├── server/                  # Go backend
+│   ├── go.mod
+│   ├── cmd/fastlane/            # main entry point (empty for now)
+│   ├── cmd/scorecurve/          # prints a points curve for any scoring settings
 │   └── internal/
 │       ├── config/  scoring/  game/  hub/  store/
 │       ├── httpapi/  auth/  quizimport/  report/
@@ -152,9 +158,9 @@ FastLane/
 | Phase | What | Status |
 |------:|------|--------|
 | 1 | Repo setup (this) | **Done** |
-| 2 | Review user flows and the Neon DB schema | **Next, your review** |
-| 3 | Scoring engine (pure library, heavily tested) | Planned |
-| 4 | Game server core and protocol | Planned |
+| 2 | Review user flows and the Neon DB schema | **In progress, your sign-off** |
+| 3 | Scoring engine (pure library, heavily tested) | **Built**, awaiting your review |
+| 4 | Game server core, protocol and admin Google sign-in | Planned |
 | 5 | Player resilience (join, reconnect, resend) | Planned |
 | 6 | Leaderboard and live updates | Planned |
 | 7 | Persistence to Neon and crash recovery | Planned |
