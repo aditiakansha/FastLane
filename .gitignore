@@ -1,0 +1,35 @@
+# --- secrets and local config (never commit these) ---
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# --- OS / editor ---
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+
+# --- Go ---
+/server/bin/
+/server/dist/
+*.exe
+*.test
+*.out
+coverage.*
+/server/vendor/
+
+# --- Node / frontend ---
+node_modules/
+/web/**/dist/
+/web/**/build/
+/web/**/.cache/
+npm-debug.log*
+pnpm-debug.log*
+
+# --- load tests and local output ---
+/loadtest/results/
+*.log
+tmp/
